@@ -32,6 +32,11 @@ func registerHostRoutes(app fiber.Router) {
 	group.Patch("/:id/labels", handler.updateLabels)
 }
 
+func registerAdminHostRoutes(app fiber.Router) {
+	handler := hostHandler{}
+	app.Delete("/api/v1/admin/hosts/:id", handler.adminDelete)
+}
+
 type hostHandler struct{}
 
 type hostPayload struct {
@@ -158,16 +163,30 @@ func (h hostHandler) get(c *fiber.Ctx) error {
 }
 
 func (h hostHandler) delete(c *fiber.Ctx) error {
+	return h.deleteHost(c, true)
+}
+
+func (h hostHandler) adminDelete(c *fiber.Ctx) error {
+	return h.deleteHost(c, false)
+}
+
+func (h hostHandler) deleteHost(c *fiber.Ctx, requireSignature bool) error {
 	hostID := c.Params("id")
-	logRequestEntry(c, "hostHandler.delete", map[string]any{"host_id": hostID})
+	action := "hostHandler.delete"
+	if !requireSignature {
+		action = "hostHandler.adminDelete"
+	}
+	logRequestEntry(c, action, map[string]any{"host_id": hostID})
 
 	svc, namespace, err := resolveNamespaceService(c)
 	if err != nil {
 		return err
 	}
 
-	if err := verifySignature(c, svc, hostID); err != nil {
-		return err
+	if requireSignature {
+		if err := verifySignature(c, svc, hostID); err != nil {
+			return err
+		}
 	}
 
 	if err := svc.DeleteHost(c.UserContext(), hostID); err != nil {

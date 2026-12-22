@@ -1671,3 +1671,188 @@ func TestServerWriteEndpoints_RaftFailoverReturns503WithRetryAfter(t *testing.T)
 		})
 	}
 }
+
+func TestAdminDeleteHost(t *testing.T) {
+	pubKeyHex := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	t.Run("unconfigured RaftClusterSecret returns 403 Forbidden", func(t *testing.T) {
+		srv, err := New(context.Background(), config.Config{
+			Database:          t.TempDir(),
+			RaftClusterSecret: "",
+		})
+		require.NoError(t, err)
+		defer func() { _ = srv.Close() }()
+
+		app := srv.buildApp()
+
+		res := sendTestRequest(t, app, http.MethodPost, "/hosts", nil, map[string]any{
+			"unique_key": "host-unconfigured",
+			"public_key": pubKeyHex,
+		})
+		require.Equal(t, http.StatusCreated, res.StatusCode)
+		var host struct {
+			ID string `json:"id"`
+		}
+		require.NoError(t, json.NewDecoder(res.Body).Decode(&host))
+
+		delRes := sendTestRequest(t, app, http.MethodDelete, "/api/v1/admin/hosts/"+host.ID, map[string]string{
+			"Authorization": "Bearer any-secret",
+		}, nil)
+		assert.Equal(t, http.StatusForbidden, delRes.StatusCode)
+
+		getRes := sendTestRequest(t, app, http.MethodGet, "/hosts/"+host.ID, nil, nil)
+		assert.Equal(t, http.StatusOK, getRes.StatusCode)
+	})
+
+	t.Run("strictly requires Authorization Bearer secret and deletes key-bearing host", func(t *testing.T) {
+		srv, err := New(context.Background(), config.Config{
+			Database:          t.TempDir(),
+			RaftClusterSecret: "admin-secret-123",
+		})
+		require.NoError(t, err)
+		defer func() { _ = srv.Close() }()
+
+		app := srv.buildApp()
+
+		res := sendTestRequest(t, app, http.MethodPost, "/hosts", nil, map[string]any{
+			"unique_key": "host-lost-key",
+			"public_key": pubKeyHex,
+		})
+		require.Equal(t, http.StatusCreated, res.StatusCode)
+		var host struct {
+			ID string `json:"id"`
+		}
+		require.NoError(t, json.NewDecoder(res.Body).Decode(&host))
+
+		// Existing DELETE /hosts/:id still requires host signature
+		regularDel := sendTestRequest(t, app, http.MethodDelete, "/hosts/"+host.ID, map[string]string{
+			"Authorization": "Bearer admin-secret-123",
+		}, nil)
+		assert.Equal(t, http.StatusUnauthorized, regularDel.StatusCode)
+
+		// Missing Authorization header -> 401
+		resNoAuth := sendTestRequest(t, app, http.MethodDelete, "/api/v1/admin/hosts/"+host.ID, nil, nil)
+		assert.Equal(t, http.StatusUnauthorized, resNoAuth.StatusCode)
+
+		// Wrong Bearer token -> 401
+		resWrong := sendTestRequest(t, app, http.MethodDelete, "/api/v1/admin/hosts/"+host.ID, map[string]string{
+			"Authorization": "Bearer wrong-secret",
+		}, nil)
+		assert.Equal(t, http.StatusUnauthorized, resWrong.StatusCode)
+
+		// Raw secret without Bearer prefix -> 401
+		resNoBearer := sendTestRequest(t, app, http.MethodDelete, "/api/v1/admin/hosts/"+host.ID, map[string]string{
+			"Authorization": "admin-secret-123",
+		}, nil)
+		assert.Equal(t, http.StatusUnauthorized, resNoBearer.StatusCode)
+
+		// Empty Bearer token -> 401
+		resEmptyBearer := sendTestRequest(t, app, http.MethodDelete, "/api/v1/admin/hosts/"+host.ID, map[string]string{
+			"Authorization": "Bearer ",
+		}, nil)
+		assert.Equal(t, http.StatusUnauthorized, resEmptyBearer.StatusCode)
+
+		// Valid Bearer secret -> 204 No Content and host is deleted
+		resValid := sendTestRequest(t, app, http.MethodDelete, "/api/v1/admin/hosts/"+host.ID, map[string]string{
+			"Authorization": "Bearer admin-secret-123",
+		}, nil)
+		assert.Equal(t, http.StatusNoContent, resValid.StatusCode)
+
+		// Host is gone
+		getRes := sendTestRequest(t, app, http.MethodGet, "/hosts/"+host.ID, nil, nil)
+		assert.Equal(t, http.StatusNotFound, getRes.StatusCode)
+
+		// Deleting again returns 404 Not Found
+		resMissing := sendTestRequest(t, app, http.MethodDelete, "/api/v1/admin/hosts/"+host.ID, map[string]string{
+			"Authorization": "Bearer admin-secret-123",
+		}, nil)
+		assert.Equal(t, http.StatusNotFound, resMissing.StatusCode)
+	})
+
+	t.Run("accepts case-insensitive bearer scheme, tab separator, and REMOTE_USER namespace", func(t *testing.T) {
+		srv, err := New(context.Background(), config.Config{
+			Database:          t.TempDir(),
+			RaftClusterSecret: "admin-secret-123",
+		})
+		require.NoError(t, err)
+		defer func() { _ = srv.Close() }()
+
+		app := srv.buildApp()
+
+		// Create host in non-default namespace "tenant-alpha"
+		nsHeaders := map[string]string{"REMOTE_USER": "tenant-alpha"}
+		res1 := sendTestRequest(t, app, http.MethodPost, "/hosts", nsHeaders, map[string]any{
+			"unique_key": "host-ns-1",
+			"public_key": pubKeyHex,
+		})
+		require.Equal(t, http.StatusCreated, res1.StatusCode)
+		var host1 struct {
+			ID string `json:"id"`
+		}
+		require.NoError(t, json.NewDecoder(res1.Body).Decode(&host1))
+
+		res2 := sendTestRequest(t, app, http.MethodPost, "/hosts", nsHeaders, map[string]any{
+			"unique_key": "host-ns-2",
+			"public_key": pubKeyHex,
+		})
+		require.Equal(t, http.StatusCreated, res2.StatusCode)
+		var host2 struct {
+			ID string `json:"id"`
+		}
+		require.NoError(t, json.NewDecoder(res2.Body).Decode(&host2))
+
+		// Default namespace does not see tenant-alpha host -> 404
+		wrongNS := sendTestRequest(t, app, http.MethodDelete, "/api/v1/admin/hosts/"+host1.ID, map[string]string{
+			"Authorization": "Bearer admin-secret-123",
+		}, nil)
+		assert.Equal(t, http.StatusNotFound, wrongNS.StatusCode)
+
+		// Case-insensitive "bearer " scheme deletes host1 in tenant-alpha
+		del1 := sendTestRequest(t, app, http.MethodDelete, "/api/v1/admin/hosts/"+host1.ID, map[string]string{
+			"Authorization": "bearer admin-secret-123",
+			"REMOTE_USER":   "tenant-alpha",
+		}, nil)
+		assert.Equal(t, http.StatusNoContent, del1.StatusCode)
+
+		// Tab-delimited "Bearer\t" deletes host2 in tenant-alpha
+		del2 := sendTestRequest(t, app, http.MethodDelete, "/api/v1/admin/hosts/"+host2.ID, map[string]string{
+			"Authorization": "Bearer\tadmin-secret-123",
+			"REMOTE_USER":   "tenant-alpha",
+		}, nil)
+		assert.Equal(t, http.StatusNoContent, del2.StatusCode)
+
+		// Both hosts are gone from tenant-alpha
+		get1 := sendTestRequest(t, app, http.MethodGet, "/hosts/"+host1.ID, nsHeaders, nil)
+		assert.Equal(t, http.StatusNotFound, get1.StatusCode)
+		get2 := sendTestRequest(t, app, http.MethodGet, "/hosts/"+host2.ID, nsHeaders, nil)
+		assert.Equal(t, http.StatusNotFound, get2.StatusCode)
+	})
+
+	t.Run("follower routes authenticated admin host delete through clusterRoutingMiddleware", func(t *testing.T) {
+		srv, err := New(context.Background(), config.Config{
+			Database:            t.TempDir(),
+			RaftBind:            "127.0.0.1:0",
+			RaftAdvertise:       "127.0.0.1:9090",
+			RaftBootstrapExpect: 3,
+			RaftNodeID:          "follower-node-1",
+			RaftPeers:           []string{"follower-node-1=127.0.0.1:0", "peer-2=127.0.0.1:9091", "peer-3=127.0.0.1:9092"},
+			RaftClusterSecret:   "test-cluster-secret",
+		})
+		require.NoError(t, err)
+		defer func() { _ = srv.Close() }()
+
+		require.False(t, srv.RaftNode().IsLeader())
+		app := srv.buildApp()
+
+		// Unauthenticated request blocked before proxying
+		unauthRes := sendTestRequest(t, app, http.MethodDelete, "/api/v1/admin/hosts/some-host-id", nil, nil)
+		assert.Equal(t, http.StatusUnauthorized, unauthRes.StatusCode)
+
+		// Authenticated request routes through clusterRoutingMiddleware (503 when no leader elected)
+		authRes := sendTestRequest(t, app, http.MethodDelete, "/api/v1/admin/hosts/some-host-id", map[string]string{
+			"Authorization": "Bearer test-cluster-secret",
+		}, nil)
+		assert.Equal(t, http.StatusServiceUnavailable, authRes.StatusCode)
+		assert.Equal(t, "1", authRes.Header.Get("Retry-After"))
+	})
+}

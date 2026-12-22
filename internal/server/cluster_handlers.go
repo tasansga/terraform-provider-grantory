@@ -62,20 +62,48 @@ func registerClusterRoutes(app fiber.Router, node ClusterManager) {
 
 // clusterAdminAuthMiddleware verifies authentication for cluster management endpoints.
 func clusterAdminAuthMiddleware(secret string) fiber.Handler {
+	return secretAuthMiddleware(
+		secret,
+		false,
+		"cluster secret required for dynamic membership changes",
+		"unauthorized cluster management request",
+	)
+}
+
+// adminBearerAuthMiddleware strictly requires "Authorization: Bearer <secret>" matching secret.
+func adminBearerAuthMiddleware(secret string) fiber.Handler {
+	return secretAuthMiddleware(
+		secret,
+		true,
+		"cluster secret required for admin operations",
+		"unauthorized admin request",
+	)
+}
+
+func secretAuthMiddleware(secret string, requireBearerPrefix bool, missingSecretMsg, unauthorizedMsg string) fiber.Handler {
 	secret = clusterraft.ExtractBearerToken(secret)
 	return func(c *fiber.Ctx) error {
 		if secret == "" {
-			logrus.Warn("cluster management endpoint invoked but cluster secret is not configured")
-			return fiber.NewError(fiber.StatusForbidden, "cluster secret required for dynamic membership changes")
+			logrus.Warn("admin endpoint invoked but cluster secret is not configured")
+			return fiber.NewError(fiber.StatusForbidden, missingSecretMsg)
 		}
 
-		authHeader := c.Get("Authorization")
-		token := clusterraft.ExtractBearerToken(authHeader)
+		authHeader := strings.TrimSpace(c.Get("Authorization"))
+		var token string
+		if requireBearerPrefix {
+			if len(authHeader) <= 7 || !strings.EqualFold(authHeader[:6], "bearer") || (authHeader[6] != ' ' && authHeader[6] != '\t') {
+				return fiber.NewError(fiber.StatusUnauthorized, unauthorizedMsg)
+			}
+			token = strings.TrimSpace(authHeader[7:])
+		} else {
+			token = clusterraft.ExtractBearerToken(authHeader)
+		}
+
 		if token != "" && subtle.ConstantTimeCompare([]byte(token), []byte(secret)) == 1 {
 			return c.Next()
 		}
 
-		return fiber.NewError(fiber.StatusUnauthorized, "unauthorized cluster management request")
+		return fiber.NewError(fiber.StatusUnauthorized, unauthorizedMsg)
 	}
 }
 

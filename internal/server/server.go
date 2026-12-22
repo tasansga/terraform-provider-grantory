@@ -106,12 +106,14 @@ func (s *Server) buildApp() *fiber.App {
 		clusterMgr = s.raftNode
 	}
 	registerClusterAdminAuth(app, s.cfg.RaftClusterSecret)
+	app.Use("/api/v1/admin/hosts", adminBearerAuthMiddleware(s.cfg.RaftClusterSecret))
 	app.Use(clusterRoutingMiddleware(clusterMgr, s.proxyClient))
 	registerClusterRoutes(app, clusterMgr)
 
 	api := app.Group("/", s.namespaceMiddleware())
 
 	registerHostRoutes(api)
+	registerAdminHostRoutes(api)
 	registerRequestRoutes(api)
 	registerRegisterRoutes(api)
 	registerSchemaDefinitionRoutes(api)
