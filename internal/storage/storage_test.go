@@ -4899,3 +4899,35 @@ func TestSupportsSignatureBundling(t *testing.T) {
 	pg := &postgresStore{}
 	assert.True(t, pg.SupportsSignatureBundling())
 }
+
+func TestSQLiteStoreUpdateHostPublicKey(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	st, err := New(ctx, ":memory:")
+	require.NoError(t, err)
+	defer closeStore(t, st)
+	require.NoError(t, st.Migrate(ctx))
+
+	host, err := st.CreateHost(ctx, Host{
+		UniqueKey: "uk-pub-rotate",
+		PublicKey: strings.Repeat("a", 64),
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, st.RecordSignature(ctx, host.ID, 5000, "nonce-1", time.Now().Add(time.Hour)))
+	before, err := st.GetHost(ctx, host.ID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(5000), before.LastSignatureTimestamp)
+
+	newPub := strings.Repeat("b", 64)
+	require.NoError(t, st.UpdateHostPublicKey(ctx, host.ID, newPub))
+
+	after, err := st.GetHost(ctx, host.ID)
+	require.NoError(t, err)
+	assert.Equal(t, newPub, after.PublicKey)
+	assert.Equal(t, int64(0), after.LastSignatureTimestamp)
+
+	err = st.UpdateHostPublicKey(ctx, "missing-host", newPub)
+	assert.ErrorIs(t, err, ErrHostNotFound)
+}

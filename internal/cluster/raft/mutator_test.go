@@ -1094,3 +1094,34 @@ func TestMutatorDispatchBundledSignatureAtomicity(t *testing.T) {
 	replayResp := mutator.Dispatch(ctx, cmd3)
 	assert.ErrorIs(t, replayResp.Error, storage.ErrReplayDetected)
 }
+
+func TestMutatorApplyUpdateHostPublicKey(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	var nilMutator *Mutator
+	assert.ErrorContains(t, nilMutator.ApplyUpdateHostPublicKey(ctx, "h1", "abcd"), "store not initialized")
+
+	store, err := storage.New(ctx, ":memory:")
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+
+	require.NoError(t, store.Migrate(ctx))
+
+	m := NewMutator(store)
+	assert.ErrorContains(t, m.ApplyUpdateHostPublicKey(ctx, "", "abcd"), "id is required")
+	assert.ErrorContains(t, m.ApplyUpdateHostPublicKey(ctx, "h1", ""), "public_key is required")
+
+	host, err := store.CreateHost(ctx, storage.Host{
+		UniqueKey: "uk-mutator-pub",
+		PublicKey: "1111111111111111111111111111111111111111111111111111111111111111",
+	})
+	require.NoError(t, err)
+
+	newPub := "2222222222222222222222222222222222222222222222222222222222222222"
+	require.NoError(t, m.ApplyUpdateHostPublicKey(ctx, host.ID, newPub))
+
+	updated, err := store.GetHost(ctx, host.ID)
+	require.NoError(t, err)
+	assert.Equal(t, newPub, updated.PublicKey)
+}

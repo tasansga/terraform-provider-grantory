@@ -1924,7 +1924,7 @@ func TestAdminUpdateHost(t *testing.T) {
 			"payload":    map[string]any{"bucket": "important-data"},
 		})
 		require.NoError(t, err)
-		ts1 := fmt.Sprintf("%d", time.Now().Unix())
+		ts1 := fmt.Sprintf("%d", time.Now().Unix()+100)
 		nonce1 := "nonce-1"
 		createReqRes := sendTestRequestRaw(t, app, http.MethodPost, "/requests", map[string]string{
 			"Content-Type":         "application/json",
@@ -1947,11 +1947,11 @@ func TestAdminUpdateHost(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, sendTestRequest(t, app, http.MethodPut, "/api/v1/admin/hosts/"+host.ID, map[string]string{"Authorization": "Bearer admin-secret-123"}, map[string]any{"public_key": "not-hex"}).StatusCode)
 		assert.Equal(t, http.StatusBadRequest, sendTestRequest(t, app, http.MethodPut, "/api/v1/admin/hosts/"+host.ID, map[string]string{"Authorization": "Bearer admin-secret-123"}, map[string]any{"public_key": "abcd"}).StatusCode)
 
-		// Valid Bearer secret + valid new public_key -> 200 OK
+		// Valid Bearer secret + valid new public_key (with whitespace/uppercase) -> 200 OK
 		putRes := sendTestRequest(t, app, http.MethodPut, "/api/v1/admin/hosts/"+host.ID, map[string]string{
 			"Authorization": "Bearer admin-secret-123",
 		}, map[string]any{
-			"public_key": newPubHex,
+			"public_key": "  " + strings.ToUpper(newPubHex) + "\n",
 		})
 		assert.Equal(t, http.StatusOK, putRes.StatusCode)
 		var updated struct {
@@ -1979,7 +1979,7 @@ func TestAdminUpdateHost(t *testing.T) {
 			"X-Grantory-Signature": sign(oldPriv, tsOld, nonceOld, http.MethodPatch, "/hosts/"+host.ID+"/labels", string(labelBody)),
 		}, labelBody)
 		assert.Equal(t, http.StatusUnauthorized, oldSigRes.StatusCode)
-		tsNew := fmt.Sprintf("%d", time.Now().Unix()+2)
+		tsNew := fmt.Sprintf("%d", time.Now().Unix())
 		nonceNew := "nonce-new"
 		newSigRes := sendTestRequestRaw(t, app, http.MethodPatch, "/hosts/"+host.ID+"/labels", map[string]string{
 			"Content-Type":         "application/json",

@@ -44,7 +44,7 @@ func initialHostLabels(desiredLabels map[string]string) map[string]string {
 	return labels
 }
 
-func syncHostLabels(ctx context.Context, grantoryClient *apiclient.Client, hostID string, existingLabels, desiredLabels map[string]string) error {
+func syncHostLabels(ctx context.Context, grantoryClient *apiclient.Client, hostID string, priv ed25519.PrivateKey, existingLabels, desiredLabels map[string]string) error {
 	if len(desiredLabels) == 0 {
 		return nil
 	}
@@ -72,7 +72,10 @@ func syncHostLabels(ctx context.Context, grantoryClient *apiclient.Client, hostI
 	if !needsUpdate {
 		return nil
 	}
-	_, err := grantoryClient.UpdateHostLabels(ctx, hostID, merged)
+	if len(priv) != ed25519.PrivateKeySize {
+		return fmt.Errorf("invalid ed25519 private key length %d for label sync", len(priv))
+	}
+	_, err := grantoryClient.UpdateHostLabels(apiclient.WithPrivateKey(ctx, priv), hostID, merged)
 	return err
 }
 
@@ -106,7 +109,7 @@ func EnsureClusterHostIdentity(ctx context.Context, reader client.Reader, writer
 		if err == nil {
 			secretFound = true
 			privHexBytes, _ := getSecretBytes(&secret, "privateKey")
-			if len(privHexBytes) > 0 {
+			if len(strings.TrimSpace(string(privHexBytes))) > 0 {
 				decodedPriv, err := decodePrivateKey(string(privHexBytes), "hex")
 				if err != nil {
 					return nil, fmt.Errorf("decode pre-provisioned private key in secret %s/%s: %w", secretNamespace, secretName, err)
@@ -119,7 +122,7 @@ func EnsureClusterHostIdentity(ctx context.Context, reader client.Reader, writer
 					existing, err := grantoryClient.GetHost(ctx, hostID)
 					if err == nil {
 						if strings.EqualFold(existing.PublicKey, pubHex) && existing.UniqueKey == uniqueKey {
-							if err := syncHostLabels(ctx, grantoryClient, existing.ID, existing.Labels, opts.HostLabels); err != nil {
+							if err := syncHostLabels(ctx, grantoryClient, existing.ID, priv, existing.Labels, opts.HostLabels); err != nil {
 								return nil, fmt.Errorf("sync cluster host labels: %w", err)
 							}
 							return &ClusterHostIdentity{
@@ -181,7 +184,7 @@ func EnsureClusterHostIdentity(ctx context.Context, reader client.Reader, writer
 		}
 
 		if recoveredFromConflict {
-			if err := syncHostLabels(ctx, grantoryClient, created.ID, created.Labels, opts.HostLabels); err != nil {
+			if err := syncHostLabels(ctx, grantoryClient, created.ID, priv, created.Labels, opts.HostLabels); err != nil {
 				return nil, fmt.Errorf("sync cluster host labels: %w", err)
 			}
 		}
@@ -192,9 +195,7 @@ func EnsureClusterHostIdentity(ctx context.Context, reader client.Reader, writer
 				existingSecret.Data = make(map[string][]byte)
 			}
 			existingSecret.Data["hostID"] = []byte(created.ID)
-			if len(existingSecret.Data["publicKey"]) == 0 {
-				existingSecret.Data["publicKey"] = []byte(pubHex)
-			}
+			existingSecret.Data["publicKey"] = []byte(pubHex)
 			if err := writer.Update(ctx, &existingSecret); err != nil {
 				if apierrors.IsConflict(err) {
 					continue

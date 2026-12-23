@@ -187,7 +187,8 @@ func (h hostHandler) adminUpdate(c *fiber.Ctx) error {
 	if err := c.BodyParser(&payload); err != nil {
 		return fiber.NewError(fiber.StatusBadRequest, err.Error())
 	}
-	if strings.TrimSpace(payload.PublicKey) == "" {
+	payload.PublicKey = strings.ToLower(strings.TrimSpace(payload.PublicKey))
+	if payload.PublicKey == "" {
 		return fiber.NewError(fiber.StatusBadRequest, "public_key is required")
 	}
 	if err := validatePublicKeyHex(payload.PublicKey); err != nil {

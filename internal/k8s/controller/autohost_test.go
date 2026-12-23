@@ -202,6 +202,83 @@ func TestEnsureClusterHostReusesPreProvisionedSecretKeyWithoutHostID(t *testing.
 	}
 }
 
+func TestEnsureClusterHostUpdatesStalePublicKeyAndTreatsWhitespaceAsMissing(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	pubHex := hex.EncodeToString(pub)
+	privHex := hex.EncodeToString(priv)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/hosts" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         "host-stale-pub",
+				"unique_key": "k8s-cluster",
+				"public_key": pubHex,
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	preSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "grantory-cluster-host",
+			Namespace: "grantory-system",
+		},
+		Data: map[string][]byte{
+			"publicKey":  []byte("stale-public-key"),
+			"privateKey": []byte(privHex),
+		},
+	}
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(preSecret).Build()
+	grantoryClient := clienttest.New(t, server, "", "", "")
+
+	if _, err := EnsureClusterHostIdentity(ctx, cl, cl, grantoryClient, ClusterHostOptions{
+		UniqueKey:       "k8s-cluster",
+		SecretName:      "grantory-cluster-host",
+		SecretNamespace: "grantory-system",
+	}); err != nil {
+		t.Fatalf("EnsureClusterHostIdentity stale publicKey: %v", err)
+	}
+
+	var updatedSecret corev1.Secret
+	if err := cl.Get(ctx, types.NamespacedName{Name: "grantory-cluster-host", Namespace: "grantory-system"}, &updatedSecret); err != nil {
+		t.Fatalf("get updated secret: %v", err)
+	}
+	if string(updatedSecret.Data["publicKey"]) != pubHex {
+		t.Fatalf("expected stale publicKey to be updated to %s, got %q", pubHex, string(updatedSecret.Data["publicKey"]))
+	}
+
+	// Whitespace-only privateKey should be treated as missing ("missing privateKey") instead of failing with size 0.
+	wsSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "grantory-cluster-host-ws",
+			Namespace: "grantory-system",
+		},
+		Data: map[string][]byte{
+			"privateKey": []byte("  \n\t "),
+		},
+	}
+	clWS := fake.NewClientBuilder().WithScheme(scheme).WithObjects(wsSecret).Build()
+	_, err = EnsureClusterHostIdentity(ctx, clWS, clWS, grantoryClient, ClusterHostOptions{
+		UniqueKey:       "k8s-cluster",
+		SecretName:      "grantory-cluster-host-ws",
+		SecretNamespace: "grantory-system",
+	})
+	if err == nil || !strings.Contains(err.Error(), "missing privateKey") {
+		t.Fatalf("expected missing privateKey error for whitespace-only privateKey, got %v", err)
+	}
+}
+
 func TestEnsureClusterHostFailsOnTransientNetworkErrorWithoutOverwritingSecret(t *testing.T) {
 	ctx := context.Background()
 	scheme := newTestScheme(t)
@@ -927,6 +1004,11 @@ func TestEnsureClusterHostUpdatesExistingHostLabels(t *testing.T) {
 			return
 		}
 		if r.Method == http.MethodPatch && r.URL.Path == "/hosts/host-existing-update/labels" {
+			if r.Header.Get("X-Grantory-Signature") == "" || r.Header.Get("X-Grantory-Timestamp") == "" || r.Header.Get("X-Grantory-Nonce") == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "missing signature, timestamp or nonce"})
+				return
+			}
 			patchCalled.Store(true)
 			var body map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
