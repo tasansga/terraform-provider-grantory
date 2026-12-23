@@ -3,10 +3,12 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -1854,5 +1856,183 @@ func TestAdminDeleteHost(t *testing.T) {
 		}, nil)
 		assert.Equal(t, http.StatusServiceUnavailable, authRes.StatusCode)
 		assert.Equal(t, "1", authRes.Header.Get("Retry-After"))
+	})
+}
+
+func TestAdminUpdateHost(t *testing.T) {
+	_, oldPriv, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	oldPubHex := hex.EncodeToString(oldPriv.Public().(ed25519.PublicKey))
+
+	_, newPriv, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	newPubHex := hex.EncodeToString(newPriv.Public().(ed25519.PublicKey))
+
+	t.Run("unconfigured RaftClusterSecret returns 403 Forbidden", func(t *testing.T) {
+		srv, err := New(context.Background(), config.Config{
+			Database:          t.TempDir(),
+			RaftClusterSecret: "",
+		})
+		require.NoError(t, err)
+		defer func() { _ = srv.Close() }()
+
+		app := srv.buildApp()
+
+		res := sendTestRequest(t, app, http.MethodPost, "/hosts", nil, map[string]any{
+			"unique_key": "host-unconfigured-put",
+			"public_key": oldPubHex,
+		})
+		require.Equal(t, http.StatusCreated, res.StatusCode)
+		var host struct {
+			ID string `json:"id"`
+		}
+		require.NoError(t, json.NewDecoder(res.Body).Decode(&host))
+
+		putRes := sendTestRequest(t, app, http.MethodPut, "/api/v1/admin/hosts/"+host.ID, map[string]string{
+			"Authorization": "Bearer any-secret",
+		}, map[string]any{
+			"public_key": newPubHex,
+		})
+		assert.Equal(t, http.StatusForbidden, putRes.StatusCode)
+	})
+
+	t.Run("updates public_key in place, preserves requests/grants, and enforces auth & validation", func(t *testing.T) {
+		srv, err := New(context.Background(), config.Config{
+			Database:          t.TempDir(),
+			RaftClusterSecret: "admin-secret-123",
+		})
+		require.NoError(t, err)
+		defer func() { _ = srv.Close() }()
+
+		app := srv.buildApp()
+
+		// Create host with old public key
+		res := sendTestRequest(t, app, http.MethodPost, "/hosts", nil, map[string]any{
+			"unique_key": "host-rotate-key",
+			"public_key": oldPubHex,
+		})
+		require.Equal(t, http.StatusCreated, res.StatusCode)
+		var host struct {
+			ID string `json:"id"`
+		}
+		require.NoError(t, json.NewDecoder(res.Body).Decode(&host))
+
+		// Create a request owned by this host (signed with oldPriv)
+		reqBody, err := json.Marshal(map[string]any{
+			"host_id":    host.ID,
+			"unique_key": "req-preserved",
+			"payload":    map[string]any{"bucket": "important-data"},
+		})
+		require.NoError(t, err)
+		ts1 := fmt.Sprintf("%d", time.Now().Unix())
+		nonce1 := "nonce-1"
+		createReqRes := sendTestRequestRaw(t, app, http.MethodPost, "/requests", map[string]string{
+			"Content-Type":         "application/json",
+			"X-Grantory-Timestamp": ts1,
+			"X-Grantory-Nonce":     nonce1,
+			"X-Grantory-Signature": sign(oldPriv, ts1, nonce1, http.MethodPost, "/requests", string(reqBody)),
+		}, reqBody)
+		require.Equal(t, http.StatusCreated, createReqRes.StatusCode)
+		var createdReq struct {
+			ID string `json:"id"`
+		}
+		require.NoError(t, json.NewDecoder(createReqRes.Body).Decode(&createdReq))
+
+		// Auth checks -> 401
+		assert.Equal(t, http.StatusUnauthorized, sendTestRequest(t, app, http.MethodPut, "/api/v1/admin/hosts/"+host.ID, nil, map[string]any{"public_key": newPubHex}).StatusCode)
+		assert.Equal(t, http.StatusUnauthorized, sendTestRequest(t, app, http.MethodPut, "/api/v1/admin/hosts/"+host.ID, map[string]string{"Authorization": "Bearer wrong"}, map[string]any{"public_key": newPubHex}).StatusCode)
+
+		// Validation checks -> 400
+		assert.Equal(t, http.StatusBadRequest, sendTestRequest(t, app, http.MethodPut, "/api/v1/admin/hosts/"+host.ID, map[string]string{"Authorization": "Bearer admin-secret-123"}, map[string]any{}).StatusCode)
+		assert.Equal(t, http.StatusBadRequest, sendTestRequest(t, app, http.MethodPut, "/api/v1/admin/hosts/"+host.ID, map[string]string{"Authorization": "Bearer admin-secret-123"}, map[string]any{"public_key": "not-hex"}).StatusCode)
+		assert.Equal(t, http.StatusBadRequest, sendTestRequest(t, app, http.MethodPut, "/api/v1/admin/hosts/"+host.ID, map[string]string{"Authorization": "Bearer admin-secret-123"}, map[string]any{"public_key": "abcd"}).StatusCode)
+
+		// Valid Bearer secret + valid new public_key -> 200 OK
+		putRes := sendTestRequest(t, app, http.MethodPut, "/api/v1/admin/hosts/"+host.ID, map[string]string{
+			"Authorization": "Bearer admin-secret-123",
+		}, map[string]any{
+			"public_key": newPubHex,
+		})
+		assert.Equal(t, http.StatusOK, putRes.StatusCode)
+		var updated struct {
+			ID        string `json:"id"`
+			UniqueKey string `json:"unique_key"`
+			PublicKey string `json:"public_key"`
+		}
+		require.NoError(t, json.NewDecoder(putRes.Body).Decode(&updated))
+		assert.Equal(t, host.ID, updated.ID)
+		assert.Equal(t, "host-rotate-key", updated.UniqueKey)
+		assert.Equal(t, newPubHex, updated.PublicKey)
+
+		// Existing request is preserved
+		getReqRes := sendTestRequest(t, app, http.MethodGet, "/requests/"+createdReq.ID, nil, nil)
+		assert.Equal(t, http.StatusOK, getReqRes.StatusCode)
+
+		// Old private key is rejected, new private key is accepted
+		labelBody := []byte(`{"labels":{"rotated":"true"}}`)
+		tsOld := fmt.Sprintf("%d", time.Now().Unix()+1)
+		nonceOld := "nonce-old"
+		oldSigRes := sendTestRequestRaw(t, app, http.MethodPatch, "/hosts/"+host.ID+"/labels", map[string]string{
+			"Content-Type":         "application/json",
+			"X-Grantory-Timestamp": tsOld,
+			"X-Grantory-Nonce":     nonceOld,
+			"X-Grantory-Signature": sign(oldPriv, tsOld, nonceOld, http.MethodPatch, "/hosts/"+host.ID+"/labels", string(labelBody)),
+		}, labelBody)
+		assert.Equal(t, http.StatusUnauthorized, oldSigRes.StatusCode)
+		tsNew := fmt.Sprintf("%d", time.Now().Unix()+2)
+		nonceNew := "nonce-new"
+		newSigRes := sendTestRequestRaw(t, app, http.MethodPatch, "/hosts/"+host.ID+"/labels", map[string]string{
+			"Content-Type":         "application/json",
+			"X-Grantory-Timestamp": tsNew,
+			"X-Grantory-Nonce":     nonceNew,
+			"X-Grantory-Signature": sign(newPriv, tsNew, nonceNew, http.MethodPatch, "/hosts/"+host.ID+"/labels", string(labelBody)),
+		}, labelBody)
+		assert.Equal(t, http.StatusOK, newSigRes.StatusCode)
+
+		// Non-existent host -> 404
+		missingRes := sendTestRequest(t, app, http.MethodPut, "/api/v1/admin/hosts/nonexistent-id", map[string]string{
+			"Authorization": "Bearer admin-secret-123",
+		}, map[string]any{
+			"public_key": newPubHex,
+		})
+		assert.Equal(t, http.StatusNotFound, missingRes.StatusCode)
+	})
+
+	t.Run("respects REMOTE_USER namespace isolation", func(t *testing.T) {
+		srv, err := New(context.Background(), config.Config{
+			Database:          t.TempDir(),
+			RaftClusterSecret: "admin-secret-123",
+		})
+		require.NoError(t, err)
+		defer func() { _ = srv.Close() }()
+
+		app := srv.buildApp()
+
+		res := sendTestRequest(t, app, http.MethodPost, "/hosts", map[string]string{"REMOTE_USER": "tenant-alpha"}, map[string]any{
+			"unique_key": "host-ns-put",
+			"public_key": oldPubHex,
+		})
+		require.Equal(t, http.StatusCreated, res.StatusCode)
+		var host struct {
+			ID string `json:"id"`
+		}
+		require.NoError(t, json.NewDecoder(res.Body).Decode(&host))
+
+		// Wrong namespace -> 404
+		wrongNS := sendTestRequest(t, app, http.MethodPut, "/api/v1/admin/hosts/"+host.ID, map[string]string{
+			"Authorization": "Bearer admin-secret-123",
+		}, map[string]any{
+			"public_key": newPubHex,
+		})
+		assert.Equal(t, http.StatusNotFound, wrongNS.StatusCode)
+
+		// Correct namespace -> 200
+		rightNS := sendTestRequest(t, app, http.MethodPut, "/api/v1/admin/hosts/"+host.ID, map[string]string{
+			"Authorization": "Bearer admin-secret-123",
+			"REMOTE_USER":   "tenant-alpha",
+		}, map[string]any{
+			"public_key": newPubHex,
+		})
+		assert.Equal(t, http.StatusOK, rightNS.StatusCode)
 	})
 }

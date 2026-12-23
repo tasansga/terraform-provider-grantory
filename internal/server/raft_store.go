@@ -180,6 +180,19 @@ func (s *RaftStore) UpdateHostLabels(ctx context.Context, id string, labels map[
 	return err
 }
 
+func (s *RaftStore) UpdateHostPublicKey(ctx context.Context, id string, publicKey string) error {
+	now := s.currentTime(ctx)
+	cmd, err := raft.NewCommand(s.namespace, raft.CmdUpdateHostPublicKey, now, raft.UpdateHostPublicKeyPayload{
+		ID:        id,
+		PublicKey: publicKey,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = s.propose(ctx, cmd)
+	return err
+}
+
 // ---------------------------------------------------------------------------
 // Request Operations
 // ---------------------------------------------------------------------------

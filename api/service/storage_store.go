@@ -103,6 +103,17 @@ func (a storageStore) UpdateHostLabels(ctx context.Context, id string, labels ma
 	return hostFromStorage(host), nil
 }
 
+func (a storageStore) UpdateHostPublicKey(ctx context.Context, id string, publicKey string) (Host, error) {
+	if err := a.store.UpdateHostPublicKey(ctx, id, publicKey); err != nil {
+		return Host{}, MapStorageError(err)
+	}
+	host, err := a.store.GetHost(ctx, id)
+	if err != nil {
+		return Host{}, MapStorageError(err)
+	}
+	return hostFromStorage(host), nil
+}
+
 func (a storageStore) DeleteHost(ctx context.Context, id string) error {
 	return MapStorageError(a.store.DeleteHost(ctx, id))
 }

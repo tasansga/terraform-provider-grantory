@@ -13,6 +13,7 @@ const (
 	CmdCreateHost             CommandType = "CREATE_HOST"
 	CmdDeleteHost             CommandType = "DELETE_HOST"
 	CmdUpdateHostLabels       CommandType = "UPDATE_HOST_LABELS"
+	CmdUpdateHostPublicKey    CommandType = "UPDATE_HOST_PUBLIC_KEY"
 	CmdRecordSignature        CommandType = "RECORD_SIGNATURE"
 	CmdCreateRequest          CommandType = "CREATE_REQUEST"
 	CmdUpdateRequest          CommandType = "UPDATE_REQUEST"
@@ -91,6 +92,12 @@ type DeletePayload struct {
 type UpdateLabelsPayload struct {
 	ID     string            `json:"id"`
 	Labels map[string]string `json:"labels"`
+}
+
+// UpdateHostPublicKeyPayload models the payload for rotating a host's Ed25519 public key.
+type UpdateHostPublicKeyPayload struct {
+	ID        string `json:"id"`
+	PublicKey string `json:"public_key"`
 }
 
 // UpdateRequestPayload models the payload for updating request payloads and/or labels.

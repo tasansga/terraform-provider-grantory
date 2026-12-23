@@ -67,6 +67,14 @@ func (m *Mutator) Dispatch(ctx context.Context, cmd RaftCommand) ApplyResponse {
 		err := m.ApplyUpdateHostLabels(ctx, p.ID, p.Labels)
 		return ApplyResponse{Error: err}
 
+	case CmdUpdateHostPublicKey:
+		var p UpdateHostPublicKeyPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return ApplyResponse{Error: fmt.Errorf("unmarshal update host public key payload: %w", err)}
+		}
+		err := m.ApplyUpdateHostPublicKey(ctx, p.ID, p.PublicKey)
+		return ApplyResponse{Error: err}
+
 	case CmdRecordSignature:
 		var p RecordSignaturePayload
 		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
@@ -248,6 +256,20 @@ func (m *Mutator) ApplyUpdateHostLabels(ctx context.Context, id string, labels m
 		return errors.New("id is required")
 	}
 	return m.store.UpdateHostLabels(ctx, id, labels)
+}
+
+// ApplyUpdateHostPublicKey replaces the Ed25519 public key for a host.
+func (m *Mutator) ApplyUpdateHostPublicKey(ctx context.Context, id string, publicKey string) error {
+	if m == nil || m.store == nil {
+		return fmt.Errorf("store not initialized")
+	}
+	if id == "" {
+		return errors.New("id is required")
+	}
+	if publicKey == "" {
+		return errors.New("public_key is required")
+	}
+	return m.store.UpdateHostPublicKey(ctx, id, publicKey)
 }
 
 // ApplyRecordSignature deterministically records a signature nonce and updates the host's monotonic signature timestamp.

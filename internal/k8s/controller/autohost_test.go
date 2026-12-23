@@ -23,63 +23,59 @@ import (
 	"github.com/tasansga/terraform-provider-grantory/internal/k8s/api/v1alpha1"
 )
 
-func TestEnsureClusterHostCreatesSecretAndHostWhenMissing(t *testing.T) {
+func TestEnsureClusterHostFailsWhenSecretOrPrivateKeyMissing(t *testing.T) {
 	ctx := context.Background()
 	scheme := newTestScheme(t)
 
 	var createdHost atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Path == "/hosts" {
-			createdHost.Store(true)
-			var body map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Fatalf("decode body: %v", err)
-			}
-			if body["unique_key"] != "k8s-cluster" {
-				t.Fatalf("expected unique_key k8s-cluster, got %v", body["unique_key"])
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":         "host-cluster-123",
-				"unique_key": "k8s-cluster",
-				"public_key": body["public_key"],
-			})
-			return
-		}
-		t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		createdHost.Store(true)
+		t.Fatalf("unexpected request when cluster host secret is missing: %s %s", r.Method, r.URL.Path)
 	}))
 	defer server.Close()
 
-	cl := fake.NewClientBuilder().WithScheme(scheme).Build()
 	grantoryClient := clienttest.New(t, server, "", "", "")
 
-	identity, err := EnsureClusterHostIdentity(ctx, cl, cl, grantoryClient, ClusterHostOptions{
-		UniqueKey:       "k8s-cluster",
-		SecretName:      "grantory-cluster-host",
-		SecretNamespace: "grantory-system",
+	t.Run("secret missing", func(t *testing.T) {
+		cl := fake.NewClientBuilder().WithScheme(scheme).Build()
+		_, err := EnsureClusterHostIdentity(ctx, cl, cl, grantoryClient, ClusterHostOptions{
+			UniqueKey:       "k8s-cluster",
+			SecretName:      "grantory-cluster-host",
+			SecretNamespace: "grantory-system",
+		})
+		if err == nil {
+			t.Fatalf("expected error when secret is missing, got nil")
+		}
+		if createdHost.Load() {
+			t.Fatalf("expected no Grantory API calls when secret is missing")
+		}
+		var secret corev1.Secret
+		if getErr := cl.Get(ctx, types.NamespacedName{Name: "grantory-cluster-host", Namespace: "grantory-system"}, &secret); getErr == nil {
+			t.Fatalf("expected no secret to be created with ephemeral key")
+		}
 	})
-	if err != nil {
-		t.Fatalf("EnsureClusterHostIdentity: %v", err)
-	}
 
-	if identity.HostID != "host-cluster-123" {
-		t.Fatalf("expected hostID host-cluster-123, got %s", identity.HostID)
-	}
-	if len(identity.PrivateKey) != ed25519.PrivateKeySize {
-		t.Fatalf("expected 64-byte private key, got %d", len(identity.PrivateKey))
-	}
-	if !createdHost.Load() {
-		t.Fatalf("expected CreateHost to be called on Grantory server")
-	}
-
-	var secret corev1.Secret
-	if err := cl.Get(ctx, types.NamespacedName{Name: "grantory-cluster-host", Namespace: "grantory-system"}, &secret); err != nil {
-		t.Fatalf("get secret: %v", err)
-	}
-	if string(secret.Data["hostID"]) != "host-cluster-123" {
-		t.Fatalf("expected secret hostID host-cluster-123, got %s", string(secret.Data["hostID"]))
-	}
+	t.Run("secret exists without privateKey", func(t *testing.T) {
+		emptySecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "grantory-cluster-host",
+				Namespace: "grantory-system",
+			},
+			Data: map[string][]byte{},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(emptySecret).Build()
+		_, err := EnsureClusterHostIdentity(ctx, cl, cl, grantoryClient, ClusterHostOptions{
+			UniqueKey:       "k8s-cluster",
+			SecretName:      "grantory-cluster-host",
+			SecretNamespace: "grantory-system",
+		})
+		if err == nil {
+			t.Fatalf("expected error when secret lacks privateKey, got nil")
+		}
+		if createdHost.Load() {
+			t.Fatalf("expected no Grantory API calls when secret lacks privateKey")
+		}
+	})
 }
 
 func TestEnsureClusterHostReusesExistingSecret(t *testing.T) {
@@ -450,7 +446,18 @@ func TestClusterHostBootstrapperLeaderElection(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cl := fake.NewClientBuilder().WithScheme(scheme).Build()
+	_, bootPriv, _ := ed25519.GenerateKey(nil)
+	bootSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "grantory-cluster-host",
+			Namespace: "grantory-system",
+		},
+		Data: map[string][]byte{
+			"privateKey": []byte(hex.EncodeToString(bootPriv)),
+		},
+	}
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(bootSecret).Build()
 	grantoryClient := clienttest.New(t, server, "", "", "")
 
 	bootstrapper := NewClusterHostBootstrapper(cl, cl, grantoryClient, ClusterHostOptions{
@@ -507,7 +514,18 @@ func TestClusterHostBootstrapperIsReadyAndDefensiveCopy(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cl := fake.NewClientBuilder().WithScheme(scheme).Build()
+	_, copyPriv, _ := ed25519.GenerateKey(nil)
+	copySecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "grantory-cluster-host-copy",
+			Namespace: "grantory-system",
+		},
+		Data: map[string][]byte{
+			"privateKey": []byte(hex.EncodeToString(copyPriv)),
+		},
+	}
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(copySecret).Build()
 	grantoryClient := clienttest.New(t, server, "", "", "")
 
 	bootstrapper := NewClusterHostBootstrapper(cl, cl, grantoryClient, ClusterHostOptions{
@@ -706,7 +724,18 @@ func TestEnsureClusterHost409MismatchProvidesClearError(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cl := fake.NewClientBuilder().WithScheme(scheme).Build()
+	_, priv, _ := ed25519.GenerateKey(nil)
+	preSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "grantory-cluster-host",
+			Namespace: "grantory-system",
+		},
+		Data: map[string][]byte{
+			"privateKey": []byte(hex.EncodeToString(priv)),
+		},
+	}
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(preSecret).Build()
 	grantoryClient := clienttest.New(t, server, "", "", "")
 
 	_, err := EnsureClusterHostIdentity(ctx, cl, cl, grantoryClient, ClusterHostOptions{
@@ -753,7 +782,18 @@ func TestEnsureClusterHostWithCustomLabels(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cl := fake.NewClientBuilder().WithScheme(scheme).Build()
+	_, customPriv, _ := ed25519.GenerateKey(nil)
+	customSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "grantory-cluster-host-custom",
+			Namespace: "grantory-system",
+		},
+		Data: map[string][]byte{
+			"privateKey": []byte(hex.EncodeToString(customPriv)),
+		},
+	}
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(customSecret).Build()
 	grantoryClient := clienttest.New(t, server, "", "", "")
 
 	identity, err := EnsureClusterHostIdentity(ctx, cl, cl, grantoryClient, ClusterHostOptions{
@@ -814,7 +854,18 @@ func TestEnsureClusterHostDefaultsTypeToClusterAndProtectsSystemLabels(t *testin
 	}))
 	defer server.Close()
 
-	cl := fake.NewClientBuilder().WithScheme(scheme).Build()
+	_, defaultPriv, _ := ed25519.GenerateKey(nil)
+	defaultSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "grantory-cluster-host-default",
+			Namespace: "grantory-system",
+		},
+		Data: map[string][]byte{
+			"privateKey": []byte(hex.EncodeToString(defaultPriv)),
+		},
+	}
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(defaultSecret).Build()
 	grantoryClient := clienttest.New(t, server, "", "", "")
 
 	identity, err := EnsureClusterHostIdentity(ctx, cl, cl, grantoryClient, ClusterHostOptions{

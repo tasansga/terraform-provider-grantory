@@ -639,3 +639,167 @@ func TestRaftThreeNodeAdminDeleteHost(t *testing.T) {
 		}, 10*time.Second, 50*time.Millisecond)
 	}
 }
+
+func TestRaftAdminUpdateHost(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	const clusterSecret = "test-admin-update-cluster-secret"
+	var servers []*Server
+	var httpPorts, raftPorts []int
+	for attempt := 0; attempt < 5; attempt++ {
+		ports := getFreePorts(t, 6)
+		httpPorts = ports[:3]
+		raftPorts = ports[3:]
+		peers := []string{
+			fmt.Sprintf("node-1=127.0.0.1:%d", raftPorts[0]),
+			fmt.Sprintf("node-2=127.0.0.1:%d", raftPorts[1]),
+			fmt.Sprintf("node-3=127.0.0.1:%d", raftPorts[2]),
+		}
+
+		created := make([]*Server, 0, 3)
+		var initErr error
+		for i := 0; i < 3; i++ {
+			srv, err := New(ctx, config.Config{
+				BindAddr:            fmt.Sprintf("127.0.0.1:%d", httpPorts[i]),
+				Database:            t.TempDir(),
+				RaftBind:            fmt.Sprintf("127.0.0.1:%d", raftPorts[i]),
+				RaftAdvertise:       fmt.Sprintf("127.0.0.1:%d", raftPorts[i]),
+				RaftNodeID:          fmt.Sprintf("node-%d", i+1),
+				RaftBootstrapExpect: 3,
+				RaftPeers:           peers,
+				RaftClusterSecret:   clusterSecret,
+			})
+			if err != nil {
+				initErr = err
+				break
+			}
+			created = append(created, srv)
+		}
+		if initErr == nil && len(created) == 3 {
+			servers = created
+			break
+		}
+		for _, s := range created {
+			_ = s.Close()
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	require.Len(t, servers, 3, "failed to initialize 3-node cluster")
+
+	for _, srv := range servers {
+		for j := 0; j < 3; j++ {
+			srv.RaftNode().RegisterHTTPAddr(fmt.Sprintf("127.0.0.1:%d", raftPorts[j]), fmt.Sprintf("http://127.0.0.1:%d", httpPorts[j]))
+			srv.RaftNode().RegisterHTTPAddr(fmt.Sprintf("node-%d", j+1), fmt.Sprintf("http://127.0.0.1:%d", httpPorts[j]))
+		}
+	}
+
+	var wg sync.WaitGroup
+	for _, srv := range servers {
+		wg.Add(1)
+		go func(s *Server) {
+			defer wg.Done()
+			_ = s.Serve(ctx)
+		}(srv)
+	}
+
+	t.Cleanup(func() {
+		http.DefaultClient.CloseIdleConnections()
+		cancel()
+		for _, srv := range servers {
+			_ = srv.Close()
+		}
+		wg.Wait()
+	})
+
+	for _, port := range httpPorts {
+		require.Eventually(t, func() bool {
+			resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/healthz", port))
+			if err != nil {
+				return false
+			}
+			_ = resp.Body.Close()
+			return resp.StatusCode == http.StatusOK
+		}, 10*time.Second, 50*time.Millisecond)
+	}
+
+	var leaderHTTP, followerHTTP string
+	require.Eventually(t, func() bool {
+		leaderHTTP = ""
+		followerHTTP = ""
+		for i, srv := range servers {
+			u := fmt.Sprintf("http://127.0.0.1:%d", httpPorts[i])
+			if srv.RaftNode().IsLeader() {
+				leaderHTTP = u
+			} else if followerHTTP == "" {
+				followerHTTP = u
+			}
+		}
+		return leaderHTTP != "" && followerHTTP != ""
+	}, 15*time.Second, 50*time.Millisecond)
+
+	oldPub, _, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	newPub, _, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	newPubHex := hex.EncodeToString(newPub)
+
+	hostBody, err := json.Marshal(map[string]any{
+		"unique_key": "e2e-rotate-key-host",
+		"public_key": hex.EncodeToString(oldPub),
+	})
+	require.NoError(t, err)
+
+	createReq, err := http.NewRequestWithContext(ctx, http.MethodPost, followerHTTP+"/hosts", bytes.NewReader(hostBody))
+	require.NoError(t, err)
+	createReq.Header.Set("Content-Type", "application/json")
+	createReq.Header.Set("REMOTE_USER", "tenant-e2e")
+	createResp, err := http.DefaultClient.Do(createReq)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusCreated, createResp.StatusCode)
+	var createdHost apiclient.Host
+	require.NoError(t, json.NewDecoder(createResp.Body).Decode(&createdHost))
+	_ = createResp.Body.Close()
+
+	// Update public_key via the FOLLOWER using the admin endpoint and Bearer secret
+	updateBody, err := json.Marshal(map[string]any{
+		"public_key": newPubHex,
+	})
+	require.NoError(t, err)
+	putReq, err := http.NewRequestWithContext(ctx, http.MethodPut, followerHTTP+"/api/v1/admin/hosts/"+createdHost.ID, bytes.NewReader(updateBody))
+	require.NoError(t, err)
+	putReq.Header.Set("Content-Type", "application/json")
+	putReq.Header.Set("Authorization", "Bearer "+clusterSecret)
+	putReq.Header.Set("REMOTE_USER", "tenant-e2e")
+	putResp, err := http.DefaultClient.Do(putReq)
+	require.NoError(t, err)
+	defer func() { _ = putResp.Body.Close() }()
+	require.Equal(t, http.StatusOK, putResp.StatusCode)
+	var updatedHost apiclient.Host
+	require.NoError(t, json.NewDecoder(putResp.Body).Decode(&updatedHost))
+	assert.Equal(t, newPubHex, updatedHost.PublicKey)
+
+	// Verify public_key update replicated across all nodes
+	for _, port := range httpPorts {
+		require.Eventually(t, func() bool {
+			getReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/hosts/%s", port, createdHost.ID), nil)
+			if err != nil {
+				return false
+			}
+			getReq.Header.Set("REMOTE_USER", "tenant-e2e")
+			getResp, err := http.DefaultClient.Do(getReq)
+			if err != nil {
+				return false
+			}
+			defer func() { _ = getResp.Body.Close() }()
+			if getResp.StatusCode != http.StatusOK {
+				return false
+			}
+			var got apiclient.Host
+			if err := json.NewDecoder(getResp.Body).Decode(&got); err != nil {
+				return false
+			}
+			return got.PublicKey == newPubHex
+		}, 10*time.Second, 50*time.Millisecond)
+	}
+}

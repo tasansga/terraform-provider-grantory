@@ -877,6 +877,31 @@ func (s *sqliteStore) UpdateHostLabels(ctx context.Context, id string, labels ma
 	return nil
 }
 
+// UpdateHostPublicKey replaces the public_key stored for a host.
+func (s *sqliteStore) UpdateHostPublicKey(ctx context.Context, id string, publicKey string) error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("store not initialized")
+	}
+
+	s.logDBOperation("hosts", "update_public_key", logrus.Fields{
+		"host_id":    id,
+		"public_key": publicKey,
+	})
+
+	res, err := s.db.ExecContext(ctx, `UPDATE hosts SET public_key = ?, last_signature_timestamp = NULL WHERE id = ?`, publicKey, id)
+	if err != nil {
+		return fmt.Errorf("update host public key: %w", err)
+	}
+	count, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update host public key rows affected: %w", err)
+	}
+	if count == 0 {
+		return ErrHostNotFound
+	}
+	return nil
+}
+
 func (s *sqliteStore) recordSignatureTx(ctx context.Context, tx *sql.Tx, hostID string, timestamp int64, nonce string, expiresAt time.Time) error {
 	// 1. Check monotonic timestamp
 	var lastTs sql.NullInt64

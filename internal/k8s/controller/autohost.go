@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -12,7 +11,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -141,48 +139,12 @@ func EnsureClusterHostIdentity(ctx context.Context, reader client.Reader, writer
 		}
 
 		if priv == nil {
-			pub, generatedPriv, err := ed25519.GenerateKey(rand.Reader)
-			if err != nil {
-				return nil, fmt.Errorf("generate ed25519 keypair: %w", err)
+			if !secretFound {
+				return nil, fmt.Errorf("cluster host secret %s/%s not found; pre-provision privateKey externally (ephemeral key generation is disabled)", secretNamespace, secretName)
 			}
-			priv = generatedPriv
-			pubHex = hex.EncodeToString(pub)
-
-			// Persist keypair to Secret first so private key is never orphaned
-			if secretFound {
-				if secret.Data == nil {
-					secret.Data = make(map[string][]byte)
-				}
-				secret.Data["publicKey"] = []byte(pubHex)
-				secret.Data["privateKey"] = []byte(hex.EncodeToString(priv))
-				if err := writer.Update(ctx, &secret); err != nil {
-					if apierrors.IsConflict(err) {
-						continue
-					}
-					return nil, fmt.Errorf("persist cluster host keypair: %w", err)
-				}
-			} else {
-				secretObj := &corev1.Secret{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      secretName,
-						Namespace: secretNamespace,
-					},
-					Data: map[string][]byte{
-						"publicKey":  []byte(pubHex),
-						"privateKey": []byte(hex.EncodeToString(priv)),
-					},
-				}
-				if err := writer.Create(ctx, secretObj); err != nil {
-					if apierrors.IsAlreadyExists(err) {
-						continue
-					}
-					return nil, fmt.Errorf("create cluster host secret: %w", err)
-				}
-				secretFound = true
-			}
+			return nil, fmt.Errorf("cluster host secret %s/%s missing privateKey; pre-provision privateKey externally (ephemeral key generation is disabled)", secretNamespace, secretName)
 		}
 
-		privHex := hex.EncodeToString(priv)
 		created, err := grantoryClient.CreateHost(ctx, apiclient.HostCreatePayload{
 			UniqueKey: uniqueKey,
 			PublicKey: pubHex,
@@ -230,32 +192,19 @@ func EnsureClusterHostIdentity(ctx context.Context, reader client.Reader, writer
 				existingSecret.Data = make(map[string][]byte)
 			}
 			existingSecret.Data["hostID"] = []byte(created.ID)
-			existingSecret.Data["publicKey"] = []byte(pubHex)
-			existingSecret.Data["privateKey"] = []byte(privHex)
+			if len(existingSecret.Data["publicKey"]) == 0 {
+				existingSecret.Data["publicKey"] = []byte(pubHex)
+			}
 			if err := writer.Update(ctx, &existingSecret); err != nil {
 				if apierrors.IsConflict(err) {
 					continue
 				}
 				return nil, fmt.Errorf("update cluster host secret: %w", err)
 			}
+		} else if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("cluster host secret %s/%s disappeared before storing hostID", secretNamespace, secretName)
 		} else {
-			secretObj := &corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      secretName,
-					Namespace: secretNamespace,
-				},
-				Data: map[string][]byte{
-					"hostID":     []byte(created.ID),
-					"publicKey":  []byte(pubHex),
-					"privateKey": []byte(privHex),
-				},
-			}
-			if err := writer.Create(ctx, secretObj); err != nil {
-				if apierrors.IsAlreadyExists(err) {
-					continue
-				}
-				return nil, fmt.Errorf("create cluster host secret: %w", err)
-			}
+			return nil, fmt.Errorf("read cluster host secret: %w", err)
 		}
 
 		return &ClusterHostIdentity{

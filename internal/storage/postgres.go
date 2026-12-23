@@ -729,6 +729,32 @@ func (s *postgresStore) UpdateHostLabels(ctx context.Context, id string, labels 
 	return nil
 }
 
+// UpdateHostPublicKey replaces the public_key stored for a host.
+func (s *postgresStore) UpdateHostPublicKey(ctx context.Context, id string, publicKey string) error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("store not initialized")
+	}
+
+	s.logDBOperation("hosts", "update_public_key", logrus.Fields{
+		"host_id":    id,
+		"public_key": publicKey,
+	})
+
+	query := fmt.Sprintf(`UPDATE %s SET public_key = $1, last_signature_timestamp = NULL WHERE id = $2`, s.table("hosts"))
+	res, err := s.db.ExecContext(ctx, query, publicKey, id)
+	if err != nil {
+		return fmt.Errorf("update host public key: %w", err)
+	}
+	count, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update host public key rows affected: %w", err)
+	}
+	if count == 0 {
+		return ErrHostNotFound
+	}
+	return nil
+}
+
 func (s *postgresStore) recordSignatureTx(ctx context.Context, tx *sql.Tx, hostID string, timestamp int64, nonce string, expiresAt time.Time) error {
 	// 1. Check monotonic timestamp
 	var lastTs sql.NullInt64

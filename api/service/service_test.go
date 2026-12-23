@@ -16,6 +16,7 @@ type fakeStore struct {
 	getHostFn                      func(context.Context, string) (Host, error)
 	listHostsFn                    func(context.Context) ([]Host, error)
 	updateHostLabelsFn             func(context.Context, string, map[string]string) (Host, error)
+	updateHostPublicKeyFn          func(context.Context, string, string) (Host, error)
 	deleteHostFn                   func(context.Context, string) error
 	createRequestFn                func(context.Context, RequestCreatePayload) (Request, error)
 	getRequestFn                   func(context.Context, string) (Request, error)
@@ -73,6 +74,12 @@ func (f *fakeStore) UpdateHostLabels(ctx context.Context, id string, labels map[
 		return Host{}, fmt.Errorf("unexpected UpdateHostLabels")
 	}
 	return f.updateHostLabelsFn(ctx, id, labels)
+}
+func (f *fakeStore) UpdateHostPublicKey(ctx context.Context, id string, publicKey string) (Host, error) {
+	if f.updateHostPublicKeyFn == nil {
+		return Host{}, fmt.Errorf("unexpected UpdateHostPublicKey")
+	}
+	return f.updateHostPublicKeyFn(ctx, id, publicKey)
 }
 func (f *fakeStore) DeleteHost(ctx context.Context, id string) error {
 	if f.deleteHostFn == nil {

@@ -38,6 +38,10 @@ func (s *Service) UpdateHostLabels(ctx context.Context, id string, labels map[st
 	return s.store.UpdateHostLabels(ctx, id, labels)
 }
 
+func (s *Service) UpdateHostPublicKey(ctx context.Context, id string, publicKey string) (Host, error) {
+	return s.store.UpdateHostPublicKey(ctx, id, publicKey)
+}
+
 func (s *Service) DeleteHost(ctx context.Context, id string) error {
 	return s.store.DeleteHost(ctx, id)
 }

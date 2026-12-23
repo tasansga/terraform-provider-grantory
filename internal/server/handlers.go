@@ -34,6 +34,7 @@ func registerHostRoutes(app fiber.Router) {
 
 func registerAdminHostRoutes(app fiber.Router) {
 	handler := hostHandler{}
+	app.Put("/api/v1/admin/hosts/:id", handler.adminUpdate)
 	app.Delete("/api/v1/admin/hosts/:id", handler.adminDelete)
 }
 
@@ -47,6 +48,21 @@ type hostPayload struct {
 
 type hostLabelsPayload struct {
 	Labels map[string]string `json:"labels"`
+}
+
+type adminHostUpdatePayload struct {
+	PublicKey string `json:"public_key"`
+}
+
+func validatePublicKeyHex(pubKeyHex string) error {
+	pubKey, err := hex.DecodeString(pubKeyHex)
+	if err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "invalid public key format: must be hex")
+	}
+	if len(pubKey) != ed25519.PublicKeySize {
+		return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("invalid public key size: expected %d bytes", ed25519.PublicKeySize))
+	}
+	return nil
 }
 
 func logRequestEntry(c *fiber.Ctx, handler string, details map[string]any) {
@@ -88,12 +104,8 @@ func (h hostHandler) create(c *fiber.Ctx) error {
 	}
 
 	if payload.PublicKey != "" {
-		pubKey, err := hex.DecodeString(payload.PublicKey)
-		if err != nil {
-			return fiber.NewError(fiber.StatusBadRequest, "invalid public key format: must be hex")
-		}
-		if len(pubKey) != ed25519.PublicKeySize {
-			return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("invalid public key size: expected %d bytes", ed25519.PublicKeySize))
+		if err := validatePublicKeyHex(payload.PublicKey); err != nil {
+			return err
 		}
 	}
 
@@ -168,6 +180,40 @@ func (h hostHandler) delete(c *fiber.Ctx) error {
 
 func (h hostHandler) adminDelete(c *fiber.Ctx) error {
 	return h.deleteHost(c, false)
+}
+
+func (h hostHandler) adminUpdate(c *fiber.Ctx) error {
+	var payload adminHostUpdatePayload
+	if err := c.BodyParser(&payload); err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, err.Error())
+	}
+	if strings.TrimSpace(payload.PublicKey) == "" {
+		return fiber.NewError(fiber.StatusBadRequest, "public_key is required")
+	}
+	if err := validatePublicKeyHex(payload.PublicKey); err != nil {
+		return err
+	}
+
+	hostID := c.Params("id")
+	logRequestEntry(c, "hostHandler.adminUpdate", map[string]any{"host_id": hostID, "public_key": payload.PublicKey})
+
+	svc, namespace, err := resolveNamespaceService(c)
+	if err != nil {
+		return err
+	}
+
+	updated, err := svc.UpdateHostPublicKey(c.UserContext(), hostID, payload.PublicKey)
+	if err != nil {
+		if fe, ok := asFiberError(err); ok {
+			return fe
+		}
+		if errors.Is(err, apiservice.ErrHostNotFound) {
+			return fiber.NewError(fiber.StatusNotFound, "host not found")
+		}
+		logrus.WithError(err).WithField("namespace", namespace).Error("admin update host")
+		return fiber.NewError(fiber.StatusInternalServerError, "unable to update host")
+	}
+	return c.JSON(updated)
 }
 
 func (h hostHandler) deleteHost(c *fiber.Ctx, requireSignature bool) error {

@@ -14,6 +14,7 @@ type Store interface {
 	GetHost(ctx context.Context, id string) (Host, error)
 	ListHosts(ctx context.Context) ([]Host, error)
 	UpdateHostLabels(ctx context.Context, id string, labels map[string]string) (Host, error)
+	UpdateHostPublicKey(ctx context.Context, id string, publicKey string) (Host, error)
 	DeleteHost(ctx context.Context, id string) error
 
 	CreateRequest(ctx context.Context, payload RequestCreatePayload) (Request, error)

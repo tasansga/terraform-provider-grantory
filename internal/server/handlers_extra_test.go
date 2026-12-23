@@ -190,6 +190,10 @@ func (m *mockFailingStore) UpdateHostLabels(ctx context.Context, id string, labe
 	return m.err
 }
 
+func (m *mockFailingStore) UpdateHostPublicKey(ctx context.Context, id string, publicKey string) error {
+	return m.err
+}
+
 func (m *mockFailingStore) UpdateRequest(ctx context.Context, id string, payload *map[string]any, labels *map[string]string) error {
 	return m.err
 }
@@ -616,6 +620,10 @@ func (m *mockPreReadSuccessWriteFailingStore) DeleteHost(ctx context.Context, id
 }
 
 func (m *mockPreReadSuccessWriteFailingStore) UpdateHostLabels(ctx context.Context, id string, labels map[string]string) error {
+	return m.writeErr
+}
+
+func (m *mockPreReadSuccessWriteFailingStore) UpdateHostPublicKey(ctx context.Context, id string, publicKey string) error {
 	return m.writeErr
 }
 
