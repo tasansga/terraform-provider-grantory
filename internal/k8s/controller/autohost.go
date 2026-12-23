@@ -125,6 +125,18 @@ func EnsureClusterHostIdentity(ctx context.Context, reader client.Reader, writer
 							if err := syncHostLabels(ctx, grantoryClient, existing.ID, priv, existing.Labels, opts.HostLabels); err != nil {
 								return nil, fmt.Errorf("sync cluster host labels: %w", err)
 							}
+							if curPub, _ := getSecretBytes(&secret, "publicKey"); string(curPub) != pubHex {
+								if secret.Data == nil {
+									secret.Data = make(map[string][]byte)
+								}
+								secret.Data["publicKey"] = []byte(pubHex)
+								if err := writer.Update(ctx, &secret); err != nil {
+									if apierrors.IsConflict(err) {
+										continue
+									}
+									return nil, fmt.Errorf("sync cluster host publicKey: %w", err)
+								}
+							}
 							return &ClusterHostIdentity{
 								HostID:     existing.ID,
 								PublicKey:  pubHex,

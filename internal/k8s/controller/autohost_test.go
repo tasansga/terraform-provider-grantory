@@ -137,6 +137,67 @@ func TestEnsureClusterHostReusesExistingSecret(t *testing.T) {
 	}
 }
 
+func TestEnsureClusterHostSyncsStalePublicKeyOnFastPath(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	pubHex := hex.EncodeToString(pub)
+	privHex := hex.EncodeToString(priv)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/hosts/host-fast-path" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         "host-fast-path",
+				"unique_key": "k8s-cluster",
+				"public_key": pubHex,
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	existingSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "grantory-cluster-host",
+			Namespace: "grantory-system",
+		},
+		Data: map[string][]byte{
+			"hostID":     []byte("host-fast-path"),
+			"publicKey":  []byte("stale-public-key"),
+			"privateKey": []byte(privHex),
+		},
+	}
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existingSecret).Build()
+	grantoryClient := clienttest.New(t, server, "", "", "")
+
+	identity, err := EnsureClusterHostIdentity(ctx, cl, cl, grantoryClient, ClusterHostOptions{
+		UniqueKey:       "k8s-cluster",
+		SecretName:      "grantory-cluster-host",
+		SecretNamespace: "grantory-system",
+	})
+	if err != nil {
+		t.Fatalf("EnsureClusterHostIdentity: %v", err)
+	}
+	if identity.HostID != "host-fast-path" {
+		t.Fatalf("expected host-fast-path, got %s", identity.HostID)
+	}
+
+	var updated corev1.Secret
+	if err := cl.Get(ctx, types.NamespacedName{Name: "grantory-cluster-host", Namespace: "grantory-system"}, &updated); err != nil {
+		t.Fatalf("get updated secret: %v", err)
+	}
+	if string(updated.Data["publicKey"]) != pubHex {
+		t.Fatalf("expected fast path to sync publicKey to %s, got %q", pubHex, string(updated.Data["publicKey"]))
+	}
+}
+
 func TestEnsureClusterHostReusesPreProvisionedSecretKeyWithoutHostID(t *testing.T) {
 	ctx := context.Background()
 	scheme := newTestScheme(t)

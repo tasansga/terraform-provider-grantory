@@ -227,10 +227,16 @@ grantory serve \
 
 Configure `--raft-cluster-secret` (or `RAFT_CLUSTER_SECRET`) to authenticate cluster management requests and proxy routing between cluster nodes. Nodes can also automatically join an existing cluster when peers are reachable via `--raft-auto-join` (or `RAFT_AUTO_JOIN`, enabled by default). Mutual TLS is supported via `--raft-ca-file`, `--raft-cert-file`, and `--raft-key-file`. Use `grantory cluster --help` for administrative commands (`status`, `join`, `step-down`, `remove`, `recover`).
 
-To delete a host whose Ed25519 private key was lost (without bypassing Raft consensus), send an admin delete request authenticated with `Authorization: Bearer <secret>` matching `--raft-cluster-secret`:
+To delete a host whose Ed25519 private key was lost (without bypassing Raft consensus), or rotate its Ed25519 public key in place, send an admin request authenticated with `Authorization: Bearer <secret>` matching `--raft-cluster-secret`:
 
 ```bash
 curl -X DELETE -H "Authorization: Bearer shared-secret" http://localhost:8080/api/v1/admin/hosts/<host-id>
+
+curl -X PUT \
+  -H "Authorization: Bearer shared-secret" \
+  -H "Content-Type: application/json" \
+  -d '{"public_key":"<64-char-hex-ed25519-public-key>"}' \
+  http://localhost:8080/api/v1/admin/hosts/<host-id>
 ```
 
 ## Docker image
